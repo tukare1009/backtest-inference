@@ -5,10 +5,30 @@ description = "Statistics for telling skill from luck in a backtest: Sharpe rati
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Tucker Teale" }]
+keywords = ["backtest", "sharpe-ratio", "bootstrap", "multiple-testing", "quantitative-finance"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Typing :: Typed",
+]
 dependencies = [
     "numpy>=2.0",
     "scipy>=1.13",
 ]
+
+[project.urls]
+Source = "https://github.com/tukare1009/backtest-inference"
+Methods = "https://github.com/tukare1009/backtest-inference/blob/main/docs/methods.md"
+Calibration = "https://github.com/tukare1009/backtest-inference/blob/main/docs/calibration.md"
 
 [dependency-groups]
 dev = [

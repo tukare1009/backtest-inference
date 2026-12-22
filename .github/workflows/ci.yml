@@ -21,8 +21,8 @@ jobs:
       UV_PYTHON: ${{ matrix.python }}
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
       - run: uv sync --locked
@@ -31,5 +31,14 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest --cov --cov-report=term-missing:skip-covered --cov-fail-under=95
       - run: uv run python examples/skill_or_luck.py
+      - name: The built wheel installs on its own and carries its types
+        shell: bash
+        run: |
+          uv build --wheel --out-dir built
+          uv venv clean
+          uv pip install --python clean mypy built/*.whl
+          cd tests/installed
+          uv run --no-project --python ../../clean python -m mypy --strict client.py
+          uv run --no-project --python ../../clean python client.py
       - name: Calibration study, a tenth of the simulations
         run: uv run python studies/calibration.py --quick
