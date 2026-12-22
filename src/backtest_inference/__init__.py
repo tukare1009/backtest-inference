@@ -48,6 +48,11 @@ from backtest_inference.sharpe import (
     sharpe_ratio,
     sharpe_standard_error,
 )
+from backtest_inference.skill import (
+    Null,
+    SkillTest,
+    random_portfolio_test,
+)
 
 __all__ = [
     "Attribution",
@@ -55,8 +60,10 @@ __all__ = [
     "Interval",
     "Loading",
     "Moments",
+    "Null",
     "Regression",
     "SimulatedPaths",
+    "SkillTest",
     "TTest",
     "benjamini_hochberg",
     "best_of_many",
@@ -78,6 +85,7 @@ __all__ = [
     "newey_west_lags",
     "optimal_block_length",
     "probabilistic_sharpe",
+    "random_portfolio_test",
     "required_sharpe",
     "sharpe_interval",
     "sharpe_ratio",
