@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 
-from backtest_inference._input import FloatArray, is_constant, probability, series
+from backtest_inference._input import FloatArray, constant, probability, refuse_constant, series
 from backtest_inference.risk import max_drawdown, total_return
 from backtest_inference.sharpe import sharpe_ratio
 
@@ -36,7 +36,11 @@ class Interval:
 
 @dataclass(frozen=True, slots=True)
 class SimulatedPaths:
-    """Statistics of bootstrapped histories, one entry per path."""
+    """Statistics of bootstrapped histories, one entry per path.
+
+    `sharpe` is NaN for a path whose returns are all equal, which happens when
+    the horizon is short or most returns are zero.
+    """
 
     total_return: FloatArray
     max_drawdown: FloatArray
@@ -84,8 +88,7 @@ def optimal_block_length(x: npt.ArrayLike) -> float:
     min(3 sqrt(n), n / 3), the cap used in the authors' code.
     """
     a = series(x, "x", min_size=10)
-    if is_constant(a):
-        return 1.0
+    refuse_constant(a, "x")
     n = a.size
     d = a - a.mean()
     run = max(5, math.ceil(math.log10(n)))
@@ -127,13 +130,15 @@ def bootstrap_interval(
     observed value: use `simulate_paths` to describe those.
     """
     x = series(returns, min_size=10)
+    refuse_constant(x)
     probability(confidence, "confidence")
     block = optimal_block_length(x) if mean_block is None else mean_block
-    values = np.concatenate([statistic(p) for p in _resamples(x, x.size, paths, block, seed)])
-    if not np.isfinite(values).all():
-        raise ValueError("the statistic is not finite on every resample")
+    values = np.concatenate(
+        [per_path(statistic, p) for p in _resamples(x, x.size, paths, block, seed)]
+    )
     low, high = np.quantile(values, [0.5 - confidence / 2, 0.5 + confidence / 2])
-    return Interval(float(statistic(x)), float(low), float(high), confidence, block)
+    estimate = float(per_path(statistic, x[None, :])[0])
+    return Interval(estimate, float(low), float(high), confidence, block)
 
 
 def simulate_paths(
@@ -151,12 +156,13 @@ def simulate_paths(
     past return these paths are as optimistic as the backtest.
     """
     x = series(returns, min_size=10)
+    refuse_constant(x)
     h = x.size if horizon is None else horizon
     if h < 2:
         raise ValueError(f"horizon must be at least 2, got {h}")
     block = optimal_block_length(x) if mean_block is None else mean_block
     parts = [
-        (total_return(p), max_drawdown(p), sharpe_ratio(p))
+        (total_return(p), max_drawdown(p), _sharpe_or_nan(p))
         for p in _resamples(x, h, paths, block, seed)
     ]
     total, drawdown, sharpe = (np.concatenate(column) for column in zip(*parts, strict=True))
@@ -180,6 +186,9 @@ def cluster_bootstrap_mean(
     x = series(values, "values")
     probability(confidence, "confidence")
     sums, counts = cluster_sums(x, clusters)
+    residual = sums - counts * x.mean()
+    if np.abs(residual).max() <= 1e-12 * x.size * np.abs(x).max():
+        raise ValueError("every cluster has the same mean: the interval would have no width")
     pick = np.random.default_rng(seed).integers(0, sums.size, (paths, sums.size))
     means = sums[pick].sum(axis=1) / counts[pick].sum(axis=1)
     low, high = np.quantile(means, [0.5 - confidence / 2, 0.5 + confidence / 2])
@@ -188,6 +197,8 @@ def cluster_bootstrap_mean(
 
 def cluster_sums(x: FloatArray, clusters: npt.ArrayLike) -> tuple[FloatArray, FloatArray]:
     """Sum and size of each cluster; at least two clusters are required."""
+    if _missing_label(clusters):
+        raise ValueError("clusters contains missing labels; which cluster are those values in?")
     labels = np.asarray(clusters)
     if labels.shape != x.shape:
         raise ValueError(f"{x.size} values but clusters of shape {labels.shape}")
@@ -196,6 +207,46 @@ def cluster_sums(x: FloatArray, clusters: npt.ArrayLike) -> tuple[FloatArray, Fl
     if sums.size < 2:
         raise ValueError("at least two clusters are needed")
     return sums, np.bincount(code).astype(np.float64)
+
+
+def per_path(statistic: Statistic, returns: FloatArray) -> FloatArray:
+    """`statistic` of (paths, periods) returns, checked: one finite number a path."""
+    values = np.asarray(statistic(returns), dtype=np.float64)
+    if values.shape != (returns.shape[0],):
+        raise ValueError(
+            f"the statistic must give one number per path: {returns.shape[0]} paths gave "
+            f"shape {values.shape}. Does it reduce the last axis?"
+        )
+    if not np.isfinite(values).all():
+        raise ValueError("the statistic is not finite on every path")
+    return values
+
+
+def _sharpe_or_nan(returns: FloatArray) -> FloatArray:
+    out = np.full(returns.shape[0], np.nan)
+    moving = ~constant(returns)
+    if moving.any():
+        out[moving] = sharpe_ratio(returns[moving])
+    return out
+
+
+def _missing_label(clusters: npt.ArrayLike) -> bool:
+    if isinstance(clusters, np.ma.MaskedArray) and np.ma.getmaskarray(clusters).any():
+        return True
+    a = np.asarray(clusters)
+    if a.dtype.kind in "biu":
+        return False
+    if a.dtype.kind in "fcmM":
+        return bool((a != a).any())  # NaN and NaT differ from themselves
+    # numpy turns a NaN among strings into the text "nan", so look before that.
+    return any(_is_missing(label) for label in np.asarray(clusters, dtype=object).ravel())
+
+
+def _is_missing(label: object) -> bool:
+    try:
+        return label is None or not bool(label == label)
+    except TypeError:  # pandas.NA has no truth value
+        return True
 
 
 def _resamples(

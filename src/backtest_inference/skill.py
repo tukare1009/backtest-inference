@@ -18,7 +18,8 @@ from typing import Literal
 import numpy as np
 import numpy.typing as npt
 
-from backtest_inference._input import FloatArray
+from backtest_inference._input import FloatArray, numbers
+from backtest_inference.bootstrap import per_path
 from backtest_inference.sharpe import sharpe_ratio
 
 type Null = Literal["relabel", "redraw"]
@@ -63,10 +64,10 @@ def random_portfolio_test(
     rebalance: for "redraw", True on each row where new picks start. By default
         the rows where the weights change; pass it if weights drift with prices.
     eligible: for "redraw", True where an asset could be picked, read on the
-        first row of each holding period. By default, assets with a return on
-        every row of the period, which peeks: an asset that stops trading
-        halfway is left out. Pass the point-in-time universe if it matters, with
-        delisting returns filled in.
+        first row of each holding period. By default, every asset. Required
+        when any return is missing: leaving out assets that stop trading would
+        drop the failures, so say which assets were available at the time, and
+        fill in delisting returns for those that stop within a period.
     statistic: larger is better; reduces the last axis.
 
     The p-value is (1 + number at least as good) / (samples + 1), so it is never
@@ -74,15 +75,15 @@ def random_portfolio_test(
     """
     if samples < 1:
         raise ValueError(f"samples must be positive, got {samples}")
+    if isinstance(asset_returns, np.ma.MaskedArray):
+        asset_returns = np.ma.filled(asset_returns.astype(np.float64), np.nan)
     r = np.asarray(asset_returns, dtype=np.float64)
-    w = np.asarray(weights, dtype=np.float64)
+    w = numbers(weights, "weights")
     if r.ndim != 2 or r.shape != w.shape:
         raise ValueError(
             f"asset_returns and weights must be the same periods by assets shape, "
             f"got {r.shape} and {w.shape}"
         )
-    if not np.isfinite(w).all():
-        raise ValueError("weights contains NaN or infinite values")
     if not np.isfinite(r[w != 0]).all():
         raise ValueError("the strategy holds an asset on a row where its return is missing")
     if not w.any():
@@ -117,13 +118,18 @@ def random_portfolio_test(
                 "th,tsh->st", w[a:b, held], r[a:b][:, picks]
             )
 
-    own = float(statistic(np.where(w != 0, w * np.nan_to_num(r), 0.0).sum(axis=1)))
-    others = np.asarray(statistic(random_returns), dtype=np.float64)
-    if not np.isfinite(own) or not np.isfinite(others).all():
-        raise ValueError("the statistic is not finite for the strategy or a random portfolio")
+    strategy = np.where(w != 0, w * np.nan_to_num(r), 0.0).sum(axis=1)
+    # A hedged portfolio can earn exactly zero but for rounding, and a Sharpe
+    # ratio of rounding error is noise.
+    largest = np.abs(np.where(np.isfinite(r), r, 0.0)).max(axis=1)
+    rounding = 1e-14 * np.abs(w).sum(axis=1) * largest
+    strategy[np.abs(strategy) <= rounding] = 0.0
+    random_returns[np.abs(random_returns) <= rounding] = 0.0
+    own = float(per_path(statistic, strategy[None, :])[0])
+    others = per_path(statistic, random_returns)
     # Summing the same numbers in another order moves the last digits. Count
-    # those as the ties they are.
-    tolerance = 1e-9 * max(1.0, abs(own))
+    # those as the ties they are, on the statistic's own scale.
+    tolerance = 1e-9 * max(abs(own), float(np.abs(others).max()))
     better = int((others >= own - tolerance).sum())
     return SkillTest(own, others, (1 + better) / (samples + 1))
 
@@ -144,13 +150,17 @@ def _pool(
 ) -> npt.NDArray[np.bool_]:
     """Which assets a random pick may use, set on the first row of each period."""
     pool = np.zeros(r.shape, dtype=bool)
-    given = None if eligible is None else np.asarray(eligible)
-    if given is not None and (given.shape != r.shape or given.dtype != np.bool_):
+    given = np.ones(r.shape, dtype=bool) if eligible is None else np.asarray(eligible)
+    if given.shape != r.shape or given.dtype != np.bool_:
         raise ValueError("eligible must be True or False for every row and asset")
+    if eligible is None and not np.isfinite(r).all():
+        raise ValueError(
+            "some asset returns are missing: pass eligible to say which were available"
+        )
     for a, b in zip(starts, [*starts[1:], r.shape[0]], strict=True):
         complete = np.isfinite(r[a:b]).all(axis=0)
         held = (w[a:b] != 0).any(axis=0)
-        pool[a] = complete if given is None else given[a]
+        pool[a] = given[a]
         if not complete[pool[a]].all():
             raise ValueError(f"an eligible asset has missing returns in the period from row {a}")
         if not pool[a][held].all():

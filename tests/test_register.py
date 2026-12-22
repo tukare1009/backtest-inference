@@ -41,6 +41,7 @@ def register(tmp_path: Path) -> bi.Register:
 def test_trials_and_hurdle(register: bi.Register) -> None:
     assert register.trials == 436
     assert register.hurdle(250) == bi.required_sharpe(436, 250)
+    assert register.hurdle(250, 0.5) == bi.required_sharpe(436, 250, confidence=0.5)
     assert bi.parse_register("").hurdle(250) == bi.required_sharpe(1, 250)
 
 

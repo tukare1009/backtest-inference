@@ -34,7 +34,9 @@ def test_blocks_are_geometric_and_wrap() -> None:
 
 
 def test_bootstrap_variance_matches_its_closed_form() -> None:
-    """Politis and Romano (1994), lemma 1: the exact variance of the resampled mean."""
+    """The exact variance of the resampled mean, derived rather than cited: two
+    steps k apart share a block with probability (1 - p)^k, and then their
+    covariance is the sample's circular autocovariance at k; otherwise it is 0."""
     x = ar1(0.6, 60, np.random.default_rng(2))
     n, p = x.size, 1 / 6
     d = x - x.mean()
@@ -127,4 +129,60 @@ def test_bad_inputs_are_refused() -> None:
         bi.cluster_bootstrap_mean(x, np.zeros(20))
     with pytest.raises(ValueError, match="clusters of shape"):
         bi.cluster_bootstrap_mean(x, np.zeros(3))
-    assert bi.optimal_block_length(np.ones(20)) == 1
+    flat = [0.01] * 50
+    for f in (bi.optimal_block_length, bi.bootstrap_interval, bi.simulate_paths):
+        with pytest.raises(ValueError, match="constant"):
+            f(flat)
+        with pytest.raises(ValueError, match="NaN"):
+            f([*x, np.nan])
+        with pytest.raises(ValueError, match="at least 10"):
+            f([])
+    with pytest.raises(ValueError, match="one number per path"):
+        bi.bootstrap_interval(x, lambda p: p.mean(axis=0))
+    with pytest.raises(ValueError, match="same mean"):
+        bi.cluster_bootstrap_mean([1.0, 3.0, 2.0, 2.0], [0, 0, 1, 1])
+
+
+def test_missing_cluster_labels_are_refused() -> None:
+    x, nan = [1.0, 2.0, 3.0, 5.0], float("nan")
+    dates = np.array(["2025-01-01", "NaT", "NaT", "2025-01-02"], dtype="datetime64[D]")
+    masked = np.ma.masked_equal([1, 9, 9, 2], 9)
+    for labels in ([1, nan, nan, 2], ["a", nan, nan, "b"], ["a", None, None, "b"], dates, masked):
+        for f in (bi.cluster_bootstrap_mean, bi.clustered_t):
+            with pytest.raises(ValueError, match="missing labels"):
+                f(x, labels)
+    assert bi.clustered_t(x, ["a", "nan", "nan", "b"]).degrees_of_freedom == 2
+
+
+def test_a_path_that_never_moves_has_no_sharpe_ratio() -> None:
+    x = np.zeros(100)
+    x[:3] = [0.01, -0.02, 0.03]
+    result = bi.simulate_paths(x, horizon=5, mean_block=2, paths=500)
+    still = (result.total_return == 0) & (result.max_drawdown == 0)
+    assert 0 < still.sum() < 500
+    assert (np.isnan(result.sharpe) == still).all()
+
+
+def test_block_length_is_capped() -> None:
+    """ceil(min(3 sqrt(n), n / 3)): each side of the minimum binds in turn."""
+    for n, period, cap in ((50, 10, 17), (400, 20, 60)):
+        assert bi.optimal_block_length(np.sin(2 * np.pi * np.arange(n) / period)) == cap
+
+
+def test_a_long_run_variance_estimate_that_is_not_positive_gives_the_cap() -> None:
+    """The change in white noise has long-run variance zero, so its estimate is
+    often negative. Squaring it regardless would give 27.8 here."""
+    x = np.diff(np.random.default_rng(1).standard_normal(201))
+    assert bi.optimal_block_length(x) == 43
+
+
+def test_unequal_clusters_weigh_by_size() -> None:
+    """The interval is for the mean trade, not for the mean of cluster means."""
+    rng = np.random.default_rng(9)
+    size = np.where(np.arange(60) % 2 == 0, 1, 9)
+    day = np.repeat(np.arange(60), size)
+    x = np.where(size[day] == 9, 1.0, 0.0) + rng.normal(0, 0.1, day.size)
+    wide, narrow = (bi.cluster_bootstrap_mean(x, day, confidence=c) for c in (0.95, 0.5))
+    assert wide.low < x.mean() < wide.high  # 0.9; the mean of cluster means is 0.5
+    assert wide.low > 0.75
+    assert narrow.high - narrow.low < 0.5 * (wide.high - wide.low)

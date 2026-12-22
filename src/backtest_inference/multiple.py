@@ -57,8 +57,8 @@ def best_of_many(p: float, n_trials: float) -> float:
     """
     if not 0 <= p <= 1:
         raise ValueError(f"p must lie between 0 and 1, got {p}")
-    if not n_trials >= 1:
-        raise ValueError(f"n_trials must be at least 1, got {n_trials}")
+    if not (n_trials >= 1 and math.isfinite(n_trials)):
+        raise ValueError(f"n_trials must be a finite number of at least 1, got {n_trials}")
     if p == 1:
         return 1.0
     return -math.expm1(n_trials * math.log1p(-p))

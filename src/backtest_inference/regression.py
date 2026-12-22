@@ -7,7 +7,7 @@ import numpy as np
 import numpy.typing as npt
 from scipy import stats
 
-from backtest_inference._input import FloatArray, is_constant, series
+from backtest_inference._input import FloatArray, constant, numbers, series
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,13 +58,11 @@ def newey_west(y: npt.ArrayLike, x: npt.ArrayLike, lags: int | None = None) -> R
     in short samples even when it does not.
     """
     a = series(y, "y")
-    b = np.asarray(x, dtype=np.float64)
+    b = numbers(x, "x")
     if b.ndim == 1:
         b = b[:, None]
     if b.ndim != 2 or b.shape[0] != a.size:
         raise ValueError(f"x must have one row for each of {a.size} values of y, got {b.shape}")
-    if not np.isfinite(b).all():
-        raise ValueError("x contains NaN or infinite values")
     n = a.size
     design = np.column_stack([np.ones(n), b])
     k = design.shape[1]
@@ -90,7 +88,7 @@ def newey_west(y: npt.ArrayLike, x: npt.ArrayLike, lags: int | None = None) -> R
     r_inv = np.linalg.inv(r)
     se = np.sqrt(np.maximum(np.diag(r_inv @ s @ r_inv.T), 0.0)) / scale
     centred = a - a.mean()
-    if residual @ residual <= 1e-20 * (a @ a) or is_constant(a):
+    if residual @ residual <= 1e-20 * (a @ a) or constant(a):
         raise ValueError("the regression fits exactly: its standard errors are undefined")
     t = beta / se
     return Regression(

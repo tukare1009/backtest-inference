@@ -5,9 +5,11 @@ the returns as given) and is never annualized. Multiply by sqrt(periods per
 year) for display only. Returns should already be in excess of the risk-free
 rate. Kurtosis is raw: 3 for a normal distribution.
 
-All of these results assume independent returns. Positive autocorrelation
-makes them too confident; see `docs/calibration.md` for how much, and use
-`backtest_inference.bootstrap` when returns are serially dependent.
+Treat all of these results as assuming independent returns. BLP 2012 (section
+2.4) says the standard error appears to hold for any stationary and ergodic
+returns, but in simulation positive autocorrelation makes it too confident:
+`docs/calibration.md` measures how much. Use `backtest_inference.bootstrap` when
+returns are serially dependent.
 
 References are listed in `docs/methods.md`. Abbreviations below: BLP 2012 is
 Bailey and Lopez de Prado, "The Sharpe Ratio Efficient Frontier"; BLP 2014 is
@@ -20,9 +22,19 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 from scipy import integrate
+from scipy.special import log_ndtr
 from scipy.stats import norm
 
-from backtest_inference._input import FloatArray, is_constant, probability, series
+from backtest_inference._input import (
+    FloatArray,
+    constant,
+    finite,
+    numbers,
+    paths,
+    probability,
+    refuse_constant,
+    series,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +65,7 @@ def moments(returns: npt.ArrayLike) -> Moments:
     Raises ValueError on fewer than 3 returns or a constant series.
     """
     x = series(returns, min_size=3)
-    if is_constant(x):
-        raise ValueError("returns are constant: the Sharpe ratio is undefined")
+    refuse_constant(x)
     d = x - x.mean()
     z = d / math.sqrt(float((d**2).mean()))
     return Moments(
@@ -68,11 +79,14 @@ def moments(returns: npt.ArrayLike) -> Moments:
 def sharpe_standard_error(sharpe: float, n: int, skew: float = 0.0, kurtosis: float = 3.0) -> float:
     """Standard error of an estimated Sharpe ratio over `n` independent returns.
 
-    sqrt((1 - skew * SR + (kurtosis - 1) / 4 * SR^2) / (n - 1)), BLP 2012
-    eq. 8. With skew 0 and kurtosis 3 it is Lo (2002) eq. 9, which divides by
-    n rather than n - 1.
+    sqrt((1 - skew * SR + (kurtosis - 1) / 4 * SR^2) / (n - 1)). This is the
+    estimate in BLP 2012 section 2.5, which puts n - 1 where the variance in
+    their eq. 8 has n. With skew 0 and kurtosis 3 it is Lo (2002) eq. 9, again
+    with n - 1 for n.
     """
-    if n < 2:
+    for value, name in ((sharpe, "sharpe"), (skew, "skew"), (kurtosis, "kurtosis")):
+        finite(value, name)
+    if not n >= 2:
         raise ValueError(f"n must be at least 2, got {n}")
     if kurtosis < 1 + skew**2 - 1e-9:
         # True of every distribution and every sample, so this is a mistake in
@@ -106,6 +120,7 @@ def probabilistic_sharpe(
     `benchmark`". It is often described as the probability that the true ratio
     exceeds the benchmark, which is not what a p-value measures.
     """
+    finite(benchmark, "benchmark")
     z = (sharpe - benchmark) / sharpe_standard_error(sharpe, n, skew, kurtosis)
     return float(norm.cdf(z))
 
@@ -123,9 +138,10 @@ def min_track_record_length(
     benchmark.
     """
     probability(confidence, "confidence")
+    finite(benchmark, "benchmark")
+    unit = sharpe_standard_error(sharpe, 2, skew, kurtosis)
     if sharpe <= benchmark:
         return math.inf
-    unit = sharpe_standard_error(sharpe, 2, skew, kurtosis)
     return 1 + (unit * float(norm.ppf(confidence)) / (sharpe - benchmark)) ** 2
 
 
@@ -133,27 +149,41 @@ def expected_max_sharpe(n_trials: float, trial_variance: float, *, exact: bool =
     """Expected best Sharpe ratio among `n_trials` independent trials with no skill.
 
     The trials' estimated ratios are taken as normal with mean 0 and variance
-    `trial_variance`. The default is the closed form of BLP 2014 eq. 1, which
-    published figures use. It is 7.9% too low for two trials and within 3% from
-    five. `exact=True` integrates the distribution of the maximum instead.
+    `trial_variance`. The default is the closed form printed under BLP 2014
+    eq. 2 (their eq. 1 with mean zero), which published figures use. It is
+    within 3% from three trials up but falls apart below: 7.9% low at two and
+    negative under 1.28. So under three trials the larger of the closed form
+    and the exact value is returned. The two cross once, near 2.8, which makes
+    the join continuous and the result never negative and never falling in
+    `n_trials`. `exact=True` uses the exact value throughout.
+
+    `n_trials` may be a fraction, as `effective_trials` gives. The maximum of N
+    independent trials has distribution function F^N; for a fraction, F to that
+    power is taken as the definition.
     """
-    if not n_trials >= 1:
-        raise ValueError(f"n_trials must be at least 1, got {n_trials}")
-    if not trial_variance >= 0:
-        raise ValueError(f"trial_variance must not be negative, got {trial_variance}")
+    if not (n_trials >= 1 and math.isfinite(n_trials)):
+        raise ValueError(f"n_trials must be a finite number of at least 1, got {n_trials}")
+    if not (trial_variance >= 0 and math.isfinite(trial_variance)):
+        raise ValueError(f"trial_variance must be finite and not negative, got {trial_variance}")
     if n_trials == 1:
         return 0.0
-    standard: float
-    if exact:
-        # E[max] = integral of 1 - F^N above zero, minus integral of F^N below.
-        above = integrate.quad(lambda z: -math.expm1(n_trials * norm.logcdf(z)), 0, 12, limit=200)
-        below = integrate.quad(lambda z: math.exp(n_trials * norm.logcdf(z)), -12, 0, limit=200)
-        standard = above[0] - below[0]
-    else:
+    standard = 0.0
+    if exact or n_trials < 3:
+        standard = _exact_standard_maximum(n_trials)
+    if not exact:
         g = float(np.euler_gamma)
         # isf(p) is ppf(1 - p) without the rounding for a small p.
-        standard = float((1 - g) * norm.isf(1 / n_trials) + g * norm.isf(1 / (n_trials * math.e)))
-    return float(math.sqrt(trial_variance) * standard)
+        closed = (1 - g) * norm.isf(1 / n_trials) + g * norm.isf(1 / (n_trials * math.e))
+        standard = max(standard, float(closed))
+    return math.sqrt(trial_variance) * standard
+
+
+def _exact_standard_maximum(n: float) -> float:
+    """Mean of the distribution Φ^n: the integral of 1 - Φ^n above zero less
+    the integral of Φ^n below."""
+    above = integrate.quad(lambda z: -math.expm1(n * log_ndtr(z)), 0, 12, limit=200)
+    below = integrate.quad(lambda z: math.exp(n * log_ndtr(z)), -12, 0, limit=200)
+    return float(above[0] - below[0])
 
 
 def effective_trials(trial_returns: npt.ArrayLike) -> float:
@@ -164,12 +194,10 @@ def effective_trials(trial_returns: npt.ArrayLike) -> float:
     known ends (rho 0 and 1); it is a rule of thumb, not a derived result. A
     negative average correlation is read as zero.
     """
-    r = np.asarray(trial_returns, dtype=np.float64)
+    r = numbers(trial_returns, "trial_returns")
     if r.ndim != 2 or r.shape[0] < 3 or r.shape[1] < 1:
         raise ValueError(f"trial_returns must be periods by trials, got shape {r.shape}")
-    if not np.isfinite(r).all():
-        raise ValueError("trial_returns contains NaN or infinite values")
-    if any(is_constant(column) for column in r.T):
+    if constant(r.T).any():
         raise ValueError("a trial has constant returns: its correlations are undefined")
     m = r.shape[1]
     if m == 1:
@@ -191,7 +219,9 @@ def deflated_sharpe(
     The probabilistic Sharpe ratio of `returns` against the best ratio that
     `n_trials` strategies with no skill would be expected to show.
 
-    n_trials: every variant tried, including those abandoned.
+    n_trials: every variant tried, including those abandoned. For correlated
+        variants it may be their `effective_trials`, which is smaller than the
+        number of `trial_sharpes`.
     trial_sharpes: the trials' per-period Sharpe ratios; their sample variance
         is the paper's V. It also grows when trials truly differ in skill or
         cost, which raises the bar.
@@ -206,8 +236,6 @@ def deflated_sharpe(
     m = moments(returns)
     if trial_sharpes is not None:
         s = series(trial_sharpes, "trial_sharpes")
-        if s.size > n_trials:
-            raise ValueError(f"{s.size} trial Sharpe ratios given for {n_trials} trials")
         v = float(s.var(ddof=1))
     else:
         v = 1 / (m.n - 1) if trial_variance is None else trial_variance
@@ -231,7 +259,7 @@ def required_sharpe(
     with the ratio itself.
     """
     probability(confidence, "confidence")
-    if n < 2:
+    if not n >= 2:
         raise ValueError(f"n must be at least 2, got {n}")
     v = 1 / (n - 1) if trial_variance is None else trial_variance
     luck = expected_max_sharpe(n_trials, v)
@@ -246,7 +274,9 @@ def required_sharpe(
     return (luck + math.copysign(root, z)) / a
 
 
-def sharpe_ratio(returns: FloatArray) -> FloatArray:
+def sharpe_ratio(returns: npt.ArrayLike) -> FloatArray:
     """Per-period Sharpe ratio along the last axis, for one series or many paths."""
-    result: FloatArray = np.asarray(returns.mean(axis=-1) / returns.std(axis=-1, ddof=1))
+    r = paths(returns, min_size=2)
+    refuse_constant(r)
+    result: FloatArray = np.asarray(r.mean(axis=-1) / r.std(axis=-1, ddof=1))
     return result

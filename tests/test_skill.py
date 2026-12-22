@@ -12,6 +12,16 @@ def total(paths: np.ndarray) -> np.ndarray:
     return np.asarray(paths.sum(axis=-1))
 
 
+def mean(paths: np.ndarray) -> np.ndarray:
+    return np.asarray(paths.mean(axis=-1))
+
+
+def pick_first(shape: tuple[int, ...]) -> np.ndarray:
+    w = np.zeros(shape)
+    w[:, :3] = 1 / 3
+    return w
+
+
 def test_relabel_matches_full_enumeration() -> None:
     rng = np.random.default_rng(0)
     r = rng.standard_normal((6, 5))
@@ -37,6 +47,36 @@ def test_redraw_matches_full_enumeration() -> None:
     own = first[0] + second[3]
     result = bi.random_portfolio_test(r, w, null="redraw", statistic=total, samples=40_000)
     assert result.p_value == pytest.approx(np.mean(every >= own - 1e-12), abs=0.01)
+
+
+def test_new_picks_start_on_the_flagged_rows() -> None:
+    r = np.array([[0.0, 1.0], [0.0, 10.0], [0.0, 100.0], [0.0, 1000.0]])
+    w = np.tile([1.0, 0.0], (4, 1))
+    flags = np.array([True, False, True, False])
+    result = bi.random_portfolio_test(
+        r, w, null="redraw", rebalance=flags, statistic=total, samples=200
+    )
+    assert set(result.null_statistics) == {0.0, 11.0, 1100.0, 1111.0}
+
+
+def test_the_units_of_returns_do_not_change_the_p_value() -> None:
+    r = np.random.default_rng(6).standard_normal((60, 10))
+    w = pick_first(r.shape)
+    p = {
+        bi.random_portfolio_test(r * unit, w, statistic=mean, samples=300).p_value
+        for unit in (1e-12, 1.0, 1e6)
+    }
+    assert len(p) == 1
+
+
+def test_a_portfolio_that_is_flat_but_for_rounding_has_no_sharpe_ratio() -> None:
+    """Holding every asset earns exactly nothing against the equal-weighted market."""
+    r = np.random.default_rng(7).normal(0, 0.01, (250, 10))
+    r -= r.mean(axis=1, keepdims=True)
+    everything = np.full_like(r, 0.1)
+    with pytest.raises(ValueError, match="constant"):
+        bi.random_portfolio_test(r, everything, samples=50)
+    assert bi.random_portfolio_test(r, everything, statistic=mean, samples=50).p_value == 1
 
 
 def test_redraw_only_picks_eligible_assets() -> None:
@@ -127,6 +167,8 @@ def test_bad_inputs_are_refused() -> None:
         ((r, w), {"null": "redraw", "rebalance": np.ones(10)}, "one True or False per row"),
         ((r, w), {"null": "redraw", "eligible": np.ones_like(r)}, "every row and asset"),
         ((r, w), {"null": "redraw", "eligible": w == 0}, "outside the eligible set"),
+        ((gap, w), {"null": "redraw"}, "pass eligible"),
+        ((r, w), {"statistic": lambda x: x.sum()}, "one number per path"),
         ((gap, w), {"null": "redraw", "eligible": w >= 0}, "missing returns"),
         ((r, w), {"statistic": lambda x: x.sum(axis=-1) * np.nan}, "not finite"),
     ]

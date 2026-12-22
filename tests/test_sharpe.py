@@ -90,9 +90,43 @@ def test_exact_expected_maximum(n: int) -> None:
     assert abs(error) < (0.03 if n >= 5 else 0.08)
 
 
-def test_two_trial_error_stated_in_the_docstring() -> None:
-    ratio = bi.expected_max_sharpe(2, 1.0) / bi.expected_max_sharpe(2, 1.0, exact=True)
-    assert ratio - 1 == pytest.approx(-0.079, abs=5e-4)
+def test_expected_maximum_for_a_fractional_count() -> None:
+    """Never negative, never falling, no jump, including where the methods join."""
+    n = np.concatenate([np.linspace(1, 4, 601), np.geomspace(5, 1e6, 60)])
+    level = np.array([bi.expected_max_sharpe(k, 1.0) for k in n])
+    assert level[0] == 0 and (np.diff(level) > 0).all()
+    # The slope is at most 0.9 per trial (its value at N = 1), so steps of
+    # 0.005 trials cannot move the level by more than this unless it jumps.
+    assert np.diff(level[:601]).max() < 0.0046
+    assert bi.expected_max_sharpe(3 - 1e-9, 1.0) == pytest.approx(level[400], abs=1e-8)
+    assert bi.expected_max_sharpe(1.01, 1.0) == pytest.approx(0.00897, abs=1e-5)
+    assert bi.expected_max_sharpe(2, 1.0) == pytest.approx(1 / math.sqrt(math.pi))
+
+
+@given(st.floats(1, 50), st.floats(0, 50))
+def test_expected_maximum_never_falls(n: float, more: float) -> None:
+    low, high = (bi.expected_max_sharpe(k, 1.0) for k in (n, n + more))
+    assert 0 <= low <= high + 1e-9
+
+
+@pytest.mark.parametrize(("variants", "rho"), [(2, 0.99), (10, 0.95)])
+@pytest.mark.parametrize("spread", ["null", "trials"])
+def test_best_of_correlated_variants_is_not_flattered(
+    variants: int, rho: float, spread: str
+) -> None:
+    """Deflating by an effective count near one must never raise significance."""
+    rng = np.random.default_rng(10)
+    passed = 0
+    for _ in range(1500):
+        r = math.sqrt(1 - rho) * rng.standard_normal((252, variants))
+        r += math.sqrt(rho) * rng.standard_normal((252, 1))
+        sharpes = bi.sharpe_ratio(r.T)
+        best = r[:, int(np.argmax(sharpes))]
+        trials = sharpes if spread == "trials" else None
+        d = bi.deflated_sharpe(best, bi.effective_trials(r), trial_sharpes=trials)
+        assert d.probability <= bi.deflated_sharpe(best, 1).probability
+        passed += d.probability > 0.95
+    assert passed / 1500 < 0.085  # it was 0.21 for two variants before the fix
 
 
 def test_deflation_choices() -> None:
@@ -108,6 +142,23 @@ def test_deflation_choices() -> None:
     assert falling == sorted(falling, reverse=True)
 
 
+def test_the_trial_variance_given_is_the_one_used() -> None:
+    x = np.random.default_rng(1).normal(0.1, 1, 250)
+    d = bi.deflated_sharpe(x, 10, trial_variance=0.02)
+    assert d.trial_variance == 0.02
+    assert d.luck_level == bi.expected_max_sharpe(10, 0.02)
+    need = bi.required_sharpe(10, 250, trial_variance=0.02)
+    luck = bi.expected_max_sharpe(10, 0.02)
+    assert bi.probabilistic_sharpe(need, 250, benchmark=luck) == pytest.approx(0.95)
+
+
+def test_an_effective_count_below_the_number_of_trials() -> None:
+    x = np.random.default_rng(1).normal(0.1, 1, 250)
+    trials = [0.05, 0.1, 0.12, 0.08]
+    d = bi.deflated_sharpe(x, 1.7, trial_sharpes=trials)
+    assert d.luck_level == bi.expected_max_sharpe(1.7, float(np.var(trials, ddof=1)))
+
+
 def test_effective_trials() -> None:
     rng = np.random.default_rng(2)
     common = rng.standard_normal((4000, 1))
@@ -116,6 +167,8 @@ def test_effective_trials() -> None:
     assert bi.effective_trials(np.repeat(common, 20, axis=1)) == pytest.approx(1)
     assert bi.effective_trials(common + own) == pytest.approx(0.5 + 0.5 * 20, abs=0.6)
     assert bi.effective_trials(common) == 1
+    # Opposite trials: a negative average correlation counts as zero.
+    assert bi.effective_trials(np.column_stack([common + 0.5 * own[:, :1], -common])) == 2
 
 
 @given(st.floats(1, 1e6), st.integers(5, 5000), st.floats(0.05, 0.99))
@@ -142,8 +195,6 @@ def test_bad_inputs_are_refused() -> None:
         bi.sharpe_standard_error(1.0, 100, 2.0, 5.0)
     with pytest.raises(ValueError, match="too few"):
         bi.required_sharpe(10, 2)
-    with pytest.raises(ValueError, match="for 2 trials"):
-        bi.deflated_sharpe([0.1, 0.2, 0.0], 2, trial_sharpes=[0.1, 0.2, 0.3])
     with pytest.raises(ValueError, match="not both"):
         bi.deflated_sharpe([0.1, 0.2, 0.0], 2, trial_sharpes=[0.1, 0.2], trial_variance=1)
     assert bi.min_track_record_length(0.1, benchmark=0.1) == math.inf
@@ -159,6 +210,41 @@ def test_sharpe_interval() -> None:
     assert (low + high) / 2 == pytest.approx(m.sharpe)
     with pytest.raises(ValueError, match="confidence"):
         bi.sharpe_interval(x, 95)
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_numbers_that_are_not_finite_are_refused(bad: float) -> None:
+    calls = [
+        lambda: bi.sharpe_standard_error(bad, 100),
+        lambda: bi.sharpe_standard_error(0.1, 100, bad),
+        lambda: bi.sharpe_standard_error(0.1, 100, 0, bad),
+        lambda: bi.probabilistic_sharpe(bad, 100),
+        lambda: bi.probabilistic_sharpe(0.1, 100, benchmark=bad),
+        lambda: bi.min_track_record_length(bad),
+        lambda: bi.min_track_record_length(0.1, bad),
+        lambda: bi.min_track_record_length(0.1, benchmark=bad),
+        lambda: bi.min_track_record_length(0.1, confidence=bad),
+        lambda: bi.expected_max_sharpe(bad, 1),
+        lambda: bi.expected_max_sharpe(5, bad),
+        lambda: bi.required_sharpe(bad, 100),
+        lambda: bi.required_sharpe(5, 100, trial_variance=bad),
+        lambda: bi.best_of_many(bad, 5),
+        lambda: bi.best_of_many(0.1, bad),
+        lambda: bi.sharpe_ratio([0.1, 0.2, bad]),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+
+
+def test_sharpe_ratio_input() -> None:
+    assert float(bi.sharpe_ratio([1.0, 2.0, 3.0])) == 2
+    for flat in ([1.0] * 9, [0.1] * 3, [[0.1, 0.2, 0.3], [0.1, 0.1, 0.1]]):
+        with pytest.raises(ValueError, match="constant"):
+            bi.sharpe_ratio(flat)
+    for short in ([], [0.1]):
+        with pytest.raises(ValueError, match="at least 2"):
+            bi.sharpe_ratio(short)
 
 
 def test_more_bad_inputs() -> None:
