@@ -147,3 +147,32 @@ def test_bad_inputs_are_refused() -> None:
     with pytest.raises(ValueError, match="not both"):
         bi.deflated_sharpe([0.1, 0.2, 0.0], 2, trial_sharpes=[0.1, 0.2], trial_variance=1)
     assert bi.min_track_record_length(0.1, benchmark=0.1) == math.inf
+
+
+def test_sharpe_interval() -> None:
+    x = np.random.default_rng(3).normal(0.1, 1, 200)
+    m = bi.moments(x)
+    low, high = bi.sharpe_interval(x, 0.9)
+    # Its lower end is where the one-sided test at 5% stops rejecting.
+    p = bi.probabilistic_sharpe(m.sharpe, m.n, m.skew, m.kurtosis, benchmark=low)
+    assert p == pytest.approx(0.95)
+    assert (low + high) / 2 == pytest.approx(m.sharpe)
+    with pytest.raises(ValueError, match="confidence"):
+        bi.sharpe_interval(x, 95)
+
+
+def test_more_bad_inputs() -> None:
+    with pytest.raises(ValueError, match="n must be"):
+        bi.sharpe_standard_error(0.1, 1)
+    with pytest.raises(ValueError, match="n must be"):
+        bi.required_sharpe(10, 1)
+    with pytest.raises(ValueError, match="n_trials"):
+        bi.expected_max_sharpe(0.5, 1)
+    with pytest.raises(ValueError, match="trial_variance"):
+        bi.expected_max_sharpe(5, -1)
+    with pytest.raises(ValueError, match="periods by trials"):
+        bi.effective_trials([1.0, 2.0, 3.0])
+    with pytest.raises(ValueError, match="NaN"):
+        bi.effective_trials([[1.0, 2.0], [np.nan, 1.0], [0.0, 3.0]])
+    with pytest.raises(ValueError, match="constant"):
+        bi.effective_trials([[1.0, 2.0], [1.0, 1.0], [1.0, 3.0]])
