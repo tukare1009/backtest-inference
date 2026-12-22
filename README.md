@@ -66,9 +66,11 @@ bi.random_portfolio_test(asset_returns, weights)  # did the picks matter?
 bi.factor_attribution(returns, {"market": mkt, "size": smb})
 ```
 
-Input is plain arrays. Bad input (missing values, constant returns, excess
-kurtosis where raw is expected, a rank-deficient regression) raises an error
-that says what is wrong; nothing is dropped or filled in silently.
+Input is plain arrays, and the package ships its types. Bad input raises an
+error that says what is wrong: missing or infinite values, empty input, constant
+returns where a spread is needed, a loss of more than 100%, a missing cluster
+label, excess kurtosis where raw is expected, a rank-deficient regression.
+Nothing is dropped or filled in silently.
 
 A register keeps the trial count honest and stops code from reading a held-out
 period by accident:
@@ -101,8 +103,10 @@ assumptions, and which sources were not read directly.
   them overconfident.
 - The deflated Sharpe ratio is a strict test. In simulation it passes 0.1% of
   the best of 100 strategies with no skill, not 5%, and it finds real skill
-  about a third as often as `best_of_many`, which has the stated error rate
-  when trials are independent.
+  less often than `best_of_many`, which has the stated error rate when trials
+  are independent. With one skilled strategy among 100 and five years of data it
+  finds a true Sharpe ratio of 1.5 a year 16% of the time against 52%, and
+  one of 3.0 99% against 100%.
 - A trial count is only as good as the record of what was tried. No formula
   recovers trials nobody wrote down.
 - The random-portfolio test cannot tell selection from a tilt that happened to

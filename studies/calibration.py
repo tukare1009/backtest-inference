@@ -4,8 +4,8 @@
     uv run python studies/calibration.py --quick    # a tenth of the work, print only
 
 Every row simulates data with a known answer many times and counts how often
-the method errs. Each row has its own fixed seed, so rows can be rerun alone and
-in any order.
+the method errs. Each row's seed comes from its label, so adding or reordering
+rows leaves the others unchanged.
 """
 
 import argparse
@@ -17,6 +17,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from zlib import crc32
 
 import numpy as np
 from numpy.typing import NDArray
@@ -91,20 +92,21 @@ def best_of(n_trials: int, rho: float, method: str, rng: Rng) -> bool:
     r += math.sqrt(rho) * rng.standard_normal((n, 1))
     sharpes = bi.sharpe_ratio(r.T)
     best = r[:, int(np.argmax(sharpes))]
-    if method == "dsr":
+    if method in ("dsr", "effective dsr"):
         spread = sharpes if n_trials > 1 else None
-        return bi.deflated_sharpe(best, n_trials, trial_sharpes=spread).probability > 0.95
+        count = n_trials if method == "dsr" else bi.effective_trials(r)
+        return bi.deflated_sharpe(best, count, trial_sharpes=spread).probability > 0.95
     m = bi.moments(best)
     p = 1 - bi.probabilistic_sharpe(m.sharpe, m.n, m.skew, m.kurtosis)
     return (bi.best_of_many(p, n_trials) if method == "sidak" else p) < 0.05
 
 
-def finds_skill(method: str, rng: Rng) -> bool:
-    """One of 100 strategies truly has an annualized Sharpe ratio of 1.5, over
+def finds_skill(true_sharpe: float, method: str, rng: Rng) -> bool:
+    """One of 100 strategies truly has the annualized Sharpe ratio given, over
     five years. True when it is the one selected and it passes."""
     n, trials = 5 * YEAR, 100
     r = rng.standard_normal((n, trials))
-    r[:, 0] += 1.5 / math.sqrt(YEAR)
+    r[:, 0] += true_sharpe / math.sqrt(YEAR)
     sharpes = bi.sharpe_ratio(r.T)
     if int(np.argmax(sharpes)) != 0:
         return False
@@ -176,6 +178,17 @@ def rows() -> list[Row]:
             20_000,
         ),
     ]
+    out += [
+        Row(
+            ci,
+            "formula: rare crashes, 60 periods",
+            partial(sharpe_interval_misses, crashes, 60),
+            20_000,
+        ),
+        Row(
+            ci, "bootstrap: rare crashes, 60 periods", partial(bootstrap_misses, crashes, 60), 4_000
+        ),
+    ]
     for name, method, reps in (
         ("formula", sharpe_interval_misses, 20_000),
         ("bootstrap", bootstrap_misses, 4_000),
@@ -215,17 +228,29 @@ def rows() -> list[Row]:
             ("sidak", "`best_of_many` p-value"),
         ):
             out.append(Row(best, f"{where}: {name}", partial(best_of, n, rho, correction), 10_000))
-    labels = {0.0: "same average return", 0.001: "average returns differ"}
+    for n, rho in ((2, 0.99), (100, 0.5)):
+        label = f"N = {n}, correlation {rho}: deflated by `effective_trials`"
+        out.append(Row(best, label, partial(best_of, n, rho, "effective dsr"), 10_000))
+    # Standard deviation across assets of the true average daily return.
+    labels = {0.0: "no spread in average returns"}
+    labels |= {
+        s: f"average returns spread {100 * s * YEAR:.0f}% a year" for s in (0.0002, 0.0004, 0.001)
+    }
     for kind in ("random, monthly", "random, held throughout"):
         for null in ("relabel", "redraw"):
             for spread, text in labels.items():
+                if spread in (0.0002, 0.0004) and (null, kind) != (
+                    "redraw",
+                    "random, held throughout",
+                ):
+                    continue
                 out.append(
                     Row(skill, f"{null}: {kind}, {text}", partial(picks, kind, null, spread), 4_000)
                 )
     out.append(
         Row(
             skill,
-            "relabel: the least volatile names, same average return",
+            "relabel: the least volatile names, no spread in average returns",
             partial(picks, "low volatility", "relabel", 0.0),
             4_000,
         )
@@ -239,10 +264,14 @@ def rows() -> list[Row]:
             20_000,
         ),
     ]
-    power = "Real skill found: one of 100 has a true Sharpe ratio of 1.5 a year, five years"
+    power = "Real skill found: one strategy in 100 has some, five years of daily returns"
     out += [
-        Row(power, "deflated Sharpe ratio above 0.95", partial(finds_skill, "dsr"), 10_000),
-        Row(power, "`best_of_many` p-value at 5%", partial(finds_skill, "sidak"), 10_000),
+        Row(power, f"true Sharpe ratio {s} a year: {name}", partial(finds_skill, s, method), 10_000)
+        for s in (1.0, 1.5, 2.0, 2.5, 3.0)
+        for method, name in (
+            ("dsr", "deflated Sharpe ratio above 0.95"),
+            ("sidak", "`best_of_many` p-value at 5%"),
+        )
     ]
     return out
 
@@ -250,7 +279,7 @@ def rows() -> list[Row]:
 def run(index: int, scale: float) -> tuple[float, int]:
     row = rows()[index]
     reps = max(100, round(row.reps * scale))
-    rng = np.random.default_rng([2026, index])
+    rng = np.random.default_rng([2026, crc32(f"{row.table}/{row.label}".encode())])
     return float(np.mean([row.trial(rng) for _ in range(reps)])), reps
 
 

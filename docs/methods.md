@@ -15,25 +15,38 @@ of the trials' estimated Sharpe ratios, `γ` Euler's constant.
 
 | Function | Formula | Source and check |
 |---|---|---|
-| `sharpe_standard_error` | √((1 − skew·SR + (kurt − 1)/4·SR²) / (n − 1)) | [BLP 2012] eq. 8, read. With normal returns, [Lo 2002] eq. 9 and table 1, read; Lo divides by n. The skew and kurtosis form is usually credited to Mertens (2002), not read. |
+| `sharpe_standard_error` | √((1 − skew·SR + (kurt − 1)/4·SR²) / (n − 1)) | [BLP 2012] section 2.5, read: their eq. 8 gives the variance with n, and the estimate below it uses n − 1. With normal returns, [Lo 2002] eq. 9 and table 1, read; Lo divides by n. The skew and kurtosis form is usually credited to Mertens (2002), not read. |
 | `probabilistic_sharpe` | Φ((SR − benchmark) / standard error) | [BLP 2012] eq. 11 and the example on p. 10, read |
 | `min_track_record_length` | 1 + (1 − skew·SR + (kurt − 1)/4·SR²)·(z / (SR − benchmark))² | [BLP 2012] eq. 13 and figures 8 to 11, read |
-| `expected_max_sharpe` | √V·((1 − γ)·Φ⁻¹(1 − 1/N) + γ·Φ⁻¹(1 − 1/(N·e))) | [BLP 2014] eq. 1, read. `exact=True` integrates the distribution of the maximum: checked against the closed forms for N = 2 and 3 and by simulation |
+| `expected_max_sharpe` | √V·((1 − γ)·Φ⁻¹(1 − 1/N) + γ·Φ⁻¹(1 − 1/(N·e))) | The form printed under [BLP 2014] eq. 2 (eq. 1 with mean zero), read. Below N = 3, the larger of this and the exact value; see below. `exact=True` integrates the distribution of the maximum: checked against the closed forms for N = 2 and 3 and by simulation |
 | `deflated_sharpe` | `probabilistic_sharpe` with that maximum as the benchmark | [BLP 2014] eq. 2 and the example on p. 10 (three values), read |
 | `effective_trials` | ρ + (1 − ρ)·N, ρ the average correlation | [BLP 2014] eq. 9, read. The authors call it an interpolation |
 | `required_sharpe` | `deflated_sharpe` solved for SR | Derived here; tested by substituting back |
 
 **Assumptions.** Independent, identically distributed returns with finite fourth
-moment, and `n` large enough for a normal approximation. Autocorrelation breaks
-it in either direction; positive autocorrelation gives false confidence.
+moment, and `n` large enough for a normal approximation. [BLP 2012] section 2.4
+says the standard error appears to be valid for any stationary and ergodic
+returns. The simulations here do not bear that out for serial correlation: at an
+autocorrelation of 0.2, a one-sided 5% test rejects about 9% of the time at 252
+periods. Negative autocorrelation should err the other way (not simulated).
 Estimated skew and kurtosis are noisy in short samples and miss a crash that has
 not happened yet.
+
+**Few or fractional trials.** The closed form for the expected maximum is 7.9% low
+at N = 2 and negative below N = 1.28, where deflating by it would *raise*
+significance. `effective_trials` returns such counts for near-identical
+variants. Under three trials the library takes the larger of the closed form and
+the exact value. They cross once, near 2.8, so the result has no jump, is never
+negative and never falls as N grows. For a whole N the best of N independent
+trials has distribution function F^N; for a fractional N that power is taken as
+the definition.
 
 **The deflated Sharpe ratio** takes a strategy with no skill to earn zero on
 average, so feed it returns against a benchmark or a hedge, not a long-only
 portfolio's total return. `V` from the trials' own Sharpe ratios also grows when
 trials differ in cost or skill, which raises the bar. Correlated trials make the
-raw count too strict. The benchmark is the *average* best of N, and the result
+raw count too strict; `effective_trials` may be passed instead, with all the
+trials' Sharpe ratios. The benchmark is the *average* best of N, and the result
 must beat it by a further 1.64 standard errors, so its error rate is far below
 5%. `best_of_many` applies the Šidák correction, 1 − (1 − p)^N, to the p-value
 instead and has the stated rate when trials are independent.
@@ -97,8 +110,11 @@ abstract was read; both nulls are tested against full enumeration.
   been as likely to hold any relabelling of its assets.
 - `redraw` picks again at each rebalance. It handles a changing universe, but a
   redrawn portfolio averages over many names while a strategy that holds does
-  not. If assets differ in average return, a slow strategy looks unusual when it
-  is only undiversified, and the test rejects too often.
+  not. If assets differ in true average return, a slow strategy looks unusual when
+  it is only undiversified, and the test rejects too often. How much depends on
+  that spread, which a user cannot observe: [calibration.md](calibration.md) has
+  rows from 5% to 25% a year. A missing return is an error unless `eligible`
+  says which assets were available.
 
 **Fails when** the strategy leans on any characteristic that paid in the sample.
 Low-volatility names give a high Sharpe ratio with no forecast at all.
